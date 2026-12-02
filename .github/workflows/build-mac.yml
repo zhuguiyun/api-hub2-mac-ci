@@ -153,6 +153,10 @@ jobs:
           print(json.dumps(info, ensure_ascii=False))
           PY
           echo "CI_TAG=$CI_TAG" >> "$GITHUB_ENV"
+          # ZIP_NAME / COMMIT 也要进 GITHUB_ENV:下一步 gh release upload 用到,
+          # 只在 shell 变量里留着的会变成空串(2026-12-02 run 46843621403 踩过)。
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+          echo "COMMIT=$COMMIT" >> "$GITHUB_ENV"
 
       - name: 产物上架到临时 Release(供 CNB 流水线拉取;发布后由流水线删除)
         env:
