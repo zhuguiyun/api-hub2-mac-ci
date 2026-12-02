@@ -81,10 +81,17 @@ jobs:
           git config --global credential.helper '!f(){ echo "username=cnb"; echo "password=$CNB_PULL_TOKEN"; }; f'
           [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH=main
           # 先按分支名浅克隆;分支名拿不到(传了提交 SHA 等)再退回默认分支后按 ref 取。
-          git clone --depth 1 --branch "$SOURCE_BRANCH" "https://${CNB_REPO}" src 2>/dev/null \
-            || { git clone --depth 1 "https://${CNB_REPO}" src && git -C src fetch --depth 1 origin "$SOURCE_BRANCH" \
-                 && git -C src checkout --detach FETCH_HEAD; }
+          # 先按分支名浅克隆;分支名拿不到(传了提交 SHA 等)再退回默认分支后按 ref 取。
+          if ! git clone --depth 1 --branch "$SOURCE_BRANCH" "https://${CNB_REPO}" src; then
+            echo "::notice::按分支 $SOURCE_BRANCH 克隆失败,改用默认分支后再取该 ref"
+            rm -rf src
+            git clone --depth 1 "https://${CNB_REPO}" src
+            git -C src fetch --depth 1 origin "$SOURCE_BRANCH"
+            git -C src checkout --detach FETCH_HEAD
+          fi
+          test -d src/hub2 || { echo "::error::克隆结果里没有 hub2/ 目录: $(ls -la src | head -20)"; exit 1; }
           echo "源码分支 $SOURCE_BRANCH,提交 $(git -C src rev-parse HEAD)"
+          echo "::notice::workspace=$(pwd) 条目: $(ls -1 | tr '\n' ' ')"
 
       - name: 安装 Python 3.12
         uses: actions/setup-python@v5
@@ -101,6 +108,7 @@ jobs:
         env:
           MAC_NOTES: ${{ inputs.notes }}
         run: |
+          echo "::notice::cwd=$(pwd) 条目: $(ls -1 | tr '\n' ' ')"
           bash build-mac.sh
           # 按 mtime 取最新:clone 时 dist/ 已带源码仓旧 darwin zip,新构建的 zip mtime 必最新;
           # 纯 ls 字典序会在版本升级时选中旧 zip(2.0.30 < 2.0.31),导致新 zip 不进 commit(gh run 41011677039 事故)。
