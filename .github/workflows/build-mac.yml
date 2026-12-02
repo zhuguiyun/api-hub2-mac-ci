@@ -1,8 +1,18 @@
 name: build-mac
 
-# 手动触发:源码从 CNB 私有仓拉取(只读令牌),mac 上 PyInstaller 打包,
-# zip + latest.json 推回同一仓库的 dist/ 目录(推送令牌,与 Windows 打包约定一致:
-# config.example.json 的 update_url 即指向 main 分支 dist/latest.json)。
+# 触发方式(二选一):
+#   1) CNB 流水线(推荐):源码仓库往 releases 分支推送 → scripts/release_pipeline.sh 用 workflow_dispatch
+#      触发本工作流(inputs.ref = 源码分支名),构建完成后由流水线把产物从下面的临时 Release 拉回 CNB 并发布。
+#   2) 手动:GitHub 页面点 Run workflow(或在源码目录运行 mac-build.ps1)。
+#
+# 产物存放:构建完成后在本仓库建一个临时 Release(标签 ci-<版本>-<run_id>,预发布,不参与 latest),
+# 里面放三个文件:<zip>、<zip>.sha256、<zip>.build-info.json。CNB 流水线按 run_id 定位该 Release,
+# 校验 sha256 后拉走;发布成功后由流水线删除这个临时 Release(拉取失败可重试,不必重新构建)。
+# 不再用 actions/upload-artifact:artifact 下载下来是 zip 包装,CNB 构建镜像里没有解压工具。
+#
+# 旧的「推回 CNB 源码仓 dist/」方式保留为可选项(inputs.push_to_cnb,默认 false):
+# 它会把 zip 提交进源码仓库历史,与新的发布流程(产物只放公开 Release)冲突,只在没有流水线时兜底用。
+
 on:
   workflow_dispatch:
     inputs:
@@ -13,16 +23,30 @@ on:
           - arm64
           - x64
         default: arm64
+      ref:
+        description: "源码分支名(源码仓库;流水线会再核对构建用的提交,默认 main)"
+        type: string
+        default: main
+      version:
+        description: "要打包的版本号(留空 = 读源码 hub2/__init__.py 的 VERSION;填了则必须一致)"
+        type: string
+        default: ""
       notes:
-        description: "更新内容(每行一条,写入 latest.json,可留空)"
+        description: "更新内容(每行一条,写入构建信息,可留空)"
+        type: string
         required: false
         default: ""
+      push_to_cnb:
+        description: "兼容旧流程:把 zip + latest.json 推回 CNB 源码仓 dist/(默认不推)"
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   CNB_REPO: cnb.cool/yunone.top/api-hub2
+  GH_REPO: zhuguiyun/api-hub2-mac-ci
 
 jobs:
   build:
@@ -33,6 +57,11 @@ jobs:
     # 实测:2026-11-09 探针矩阵中 macos-15 与 macos-15-intel 均拿到 runner 并成功。
     runs-on: ${{ inputs.arch == 'x64' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 40
+    env:
+      BUILD_ARCH: ${{ inputs.arch }}
+      BUILD_NOTES: ${{ inputs.notes }}
+      EXPECT_VERSION: ${{ inputs.version }}
+      SOURCE_BRANCH: ${{ inputs.ref }}
     steps:
       - name: 校验 runner 架构与所选 arch 一致(避免产物名与真实架构不符)
         run: |
@@ -41,16 +70,21 @@ jobs:
             x86_64) actual=x64   ;;
             *) echo "::error::无法识别架构 $(uname -m)"; exit 1 ;;
           esac
-          echo "requested=${{ inputs.arch }} actual=$actual os=$(sw_vers -productVersion)"
-          [ "$actual" = "${{ inputs.arch }}" ] \
-            || { echo "::error::runner 架构($actual)与所选(${{ inputs.arch }})不一致"; exit 1; }
+          echo "requested=$BUILD_ARCH actual=$actual os=$(sw_vers -productVersion)"
+          [ "$actual" = "$BUILD_ARCH" ] \
+            || { echo "::error::runner 架构($actual)与所选($BUILD_ARCH)不一致"; exit 1; }
 
       - name: 从 CNB 拉取源码(凭据 = Secrets.CNB_PULL_TOKEN,仅 repo-code:r;走 credential helper,日志不出现 token)
         env:
           CNB_PULL_TOKEN: ${{ secrets.CNB_PULL_TOKEN }}
         run: |
           git config --global credential.helper '!f(){ echo "username=cnb"; echo "password=$CNB_PULL_TOKEN"; }; f'
-          git clone --depth 1 "https://${CNB_REPO}" src
+          [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH=main
+          # 先按分支名浅克隆;分支名拿不到(传了提交 SHA 等)再退回默认分支后按 ref 取。
+          git clone --depth 1 --branch "$SOURCE_BRANCH" "https://${CNB_REPO}" src 2>/dev/null \
+            || { git clone --depth 1 "https://${CNB_REPO}" src && git -C src fetch --depth 1 origin "$SOURCE_BRANCH" \
+                 && git -C src checkout --detach FETCH_HEAD; }
+          echo "源码分支 $SOURCE_BRANCH,提交 $(git -C src rev-parse HEAD)"
 
       - name: 安装 Python 3.12
         uses: actions/setup-python@v5
@@ -71,10 +105,59 @@ jobs:
           # 按 mtime 取最新:clone 时 dist/ 已带源码仓旧 darwin zip,新构建的 zip mtime 必最新;
           # 纯 ls 字典序会在版本升级时选中旧 zip(2.0.30 < 2.0.31),导致新 zip 不进 commit(gh run 41011677039 事故)。
           Z=$(ls -t dist/api-hub2-*-darwin-*.zip | head -1)
-          echo "ZIP_NAME=$(basename "$Z")" >> "$GITHUB_ENV"
           echo "ZIP_PATH=${GITHUB_WORKSPACE}/src/${Z}" >> "$GITHUB_ENV"
 
-      - name: 产物推回 CNB 源码仓 dist/(凭据 = Secrets.CNB_PUSH_TOKEN,repo-code:rw;push URL 显式携带,GitHub 日志自动打码)
+      - name: 读取产物元信息并写构建信息(版本 / 文件名 / sha256 / 源码提交)
+        working-directory: src
+        run: |
+          ZIP_NAME="$(basename "$ZIP_PATH")"
+          VERSION="$(grep -m1 '^VERSION' hub2/__init__.py | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ -n "$EXPECT_VERSION" ] && [ "$EXPECT_VERSION" != "$VERSION" ]; then
+            echo "::error::源码 VERSION($VERSION)与输入 version($EXPECT_VERSION)不一致"; exit 1
+          fi
+          case "$ZIP_NAME" in
+            api-hub2-"$VERSION"-darwin-"$BUILD_ARCH".zip) ;;
+            *) echo "::error::产物名 $ZIP_NAME 与 VERSION $VERSION / 架构 $BUILD_ARCH 不符"; exit 1 ;;
+          esac
+          SHA="$(shasum -a 256 "$ZIP_PATH" | cut -d' ' -f1)"
+          COMMIT="$(git rev-parse HEAD)"
+          CI_TAG="ci-${VERSION}-${GITHUB_RUN_ID}"
+          echo "$SHA" > "$ZIP_PATH.sha256"
+          python3 - "$ZIP_PATH" "$ZIP_NAME" "$VERSION" "$SHA" "$COMMIT" "$CI_TAG" <<'PY'
+          import json, os, sys, time
+          zip_path, zip_name, version, sha, commit, ci_tag = sys.argv[1:7]
+          info = {
+              "version": version,
+              "arch": os.environ["BUILD_ARCH"],
+              "zip": zip_name,
+              "sha256": sha,
+              "size": os.path.getsize(zip_path),
+              "commit": commit,
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "built_at": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 8 * 3600)),
+              "notes": [l.strip() for l in os.environ.get("BUILD_NOTES", "").splitlines() if l.strip()],
+              "ci_tag": ci_tag,
+          }
+          with open(zip_path + ".build-info.json", "w", encoding="utf-8") as f:
+              json.dump(info, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print(json.dumps(info, ensure_ascii=False))
+          PY
+          echo "CI_TAG=$CI_TAG" >> "$GITHUB_ENV"
+
+      - name: 产物上架到临时 Release(供 CNB 流水线拉取;发布后由流水线删除)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$(dirname "$ZIP_PATH")"
+          gh release create "$CI_TAG" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "CI 构建 $ZIP_NAME(流水线拉取用,可删除)" \
+            --notes "源码提交 $COMMIT;由 build-mac workflow run ${GITHUB_RUN_ID} 生成。"
+          gh release upload "$CI_TAG" "$ZIP_NAME" "$ZIP_NAME.sha256" "$ZIP_NAME.build-info.json"
+          echo "流水线拉取: GET https://api.github.com/repos/$GH_REPO/releases/tags/$CI_TAG"
+
+      - name: (兼容旧流程)产物推回 CNB 源码仓 dist/(仅 inputs.push_to_cnb=true)
+        if: ${{ inputs.push_to_cnb }}
         working-directory: src
         env:
           CNB_PUSH_TOKEN: ${{ secrets.CNB_PUSH_TOKEN }}
@@ -88,13 +171,5 @@ jobs:
           done
           git add -f "dist/$ZIP_NAME" dist/latest.json
           git commit -m "mac build $ZIP_NAME (gh run ${{ github.run_id }})"
-          git push "https://cnb:${CNB_PUSH_TOKEN}@${CNB_REPO}" HEAD:main
-          echo "回传完成,下载页: https://${CNB_REPO}/-/blob/main/dist/"
-          echo "latest:      https://api.${CNB_REPO}/-/git/raw/main/dist/latest.json"
-
-      - name: 上传 artifact 备份(30 天自动过期)
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.ZIP_NAME }}
-          path: ${{ env.ZIP_PATH }}
-          retention-days: 30
+          git push "https://cnb:${CNB_PUSH_TOKEN}@${CNB_REPO}" HEAD:"$SOURCE_BRANCH"
+          echo "回传完成,下载页: https://${CNB_REPO}/-/blob/${SOURCE_BRANCH}/dist/"
