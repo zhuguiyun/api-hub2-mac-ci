@@ -81,7 +81,6 @@ jobs:
           git config --global credential.helper '!f(){ echo "username=cnb"; echo "password=$CNB_PULL_TOKEN"; }; f'
           [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH=main
           # 先按分支名浅克隆;分支名拿不到(传了提交 SHA 等)再退回默认分支后按 ref 取。
-          # 先按分支名浅克隆;分支名拿不到(传了提交 SHA 等)再退回默认分支后按 ref 取。
           if ! out="$(git clone --depth 1 --branch "$SOURCE_BRANCH" "https://${CNB_REPO}" src 2>&1)"; then
             if echo "$out" | grep -q "Credentials have Expired"; then
               echo "::error::Secrets.CNB_PULL_TOKEN 已在 CNB 侧过期。请到 CNB 新建访问令牌(私有仓 yunone.top/api-hub2,权限 repo-code:r),再更新本仓库的 Secret CNB_PULL_TOKEN。" >&2
