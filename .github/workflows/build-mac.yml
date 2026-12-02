@@ -82,8 +82,10 @@ jobs:
           [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH=main
           # 先按分支名浅克隆;分支名拿不到(传了提交 SHA 等)再退回默认分支后按 ref 取。
           # 先按分支名浅克隆;分支名拿不到(传了提交 SHA 等)再退回默认分支后按 ref 取。
-          if ! git clone --depth 1 --branch "$SOURCE_BRANCH" "https://${CNB_REPO}" src; then
+          echo "::notice::git $(git --version | head -1); cnb.cool http=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 https://cnb.cool/ || echo ERR); token 长度=${#CNB_PULL_TOKEN}"
+          if ! out="$(git clone --depth 1 --branch "$SOURCE_BRANCH" "https://${CNB_REPO}" src 2>&1)"; then
             echo "::notice::按分支 $SOURCE_BRANCH 克隆失败,改用默认分支后再取该 ref"
+            echo "::notice::clone 输出: $(echo "$out" | sed -E 's#(password=|token=)[^ ]+#\1<已隐去>#g' | tr '\n' '|' | head -c 600)"
             rm -rf src
             git clone --depth 1 "https://${CNB_REPO}" src
             git -C src fetch --depth 1 origin "$SOURCE_BRANCH"
